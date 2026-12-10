@@ -9,7 +9,7 @@
 * Runs 'git gc' to clean up unnecessary files & optimize your local repo
 * Checks your local branches for ones that show as merged to master, and asks for your permission to delete them
 * Checks your local branches for ones that have their corresponding pull requests merged, and asks for your permission to delete them
-* Checks locked worktrees safely. Existing worktrees are offered for removal only when clean and landed; missing locked worktrees remain an interactive cleanup task. Automatic mode leaves missing, dirty, detached, unlanded, and unverifiable worktrees intact. Removing a worktree never deletes its branch, so later branch-pruning steps decide that separately
+* Offers to remove landed worktrees and their branches.
 * If flagged, rebases all your local branches to the latest master
 
 ## Installation
@@ -31,32 +31,31 @@ and it will checkout master/main, pull the latest, and clean up branches for you
 
 If your repo doesn't _have_ a master/main branch, you can specify your trunk branch with the `--trunk <branchname>` parameter
 
+### Worktree cleanup
+
+`gh tidy` offers to remove a worktree if its branch tip is in trunk or matches
+the head of a merged pull request. It lists any uncommitted changes and asks
+whether to discard them without a backup. Branch deletion has a separate prompt.
+Trunk and branches in retained worktrees stay protected.
+
+Cleanup skips detached worktrees and unverified tips. A missing locked worktree
+requires interactive confirmation. Removing a worktree deletes ignored files such
+as `.env`, even in automatic mode.
+
 ### Non-interactive use
 
-For cron jobs, CI runners, post-merge git hooks, and other non-interactive contexts where the
-interactive `(y/n)` prompts would hang, pass `--auto-delete-merged`:
+Use `gh tidy --auto-delete-merged` or set `GH_TIDY_AUTO_DELETE_MERGED=true` for
+unattended cleanup. Otherwise, prompts are skipped when stdin has no terminal.
+
+Automatic cleanup saves staged, unstaged, and untracked files before removing a
+dirty worktree. If the backup fails, the worktree stays. Backups exclude ignored
+files and persist until you delete them. Use the ref printed during cleanup.
 
 ```sh
-gh tidy --auto-delete-merged --skip-update-check --skip-gc
+git for-each-ref --format='%(refname)' refs/gh-tidy/leftovers
+git stash apply --index <ref>   # Restore files and staging in a clean worktree
+git update-ref -d <ref>         # Delete the backup
 ```
-
-Or set the environment variable to keep your scripts flag-free:
-
-```sh
-export GH_TIDY_AUTO_DELETE_MERGED=true
-gh tidy
-```
-
-Example post-merge hook (`.git/hooks/post-merge`):
-
-```sh
-#!/usr/bin/env bash
-GH_TIDY_AUTO_DELETE_MERGED=true gh tidy --skip-update-check --skip-gc
-```
-
-Merged branches are still protected by the same safety checks as interactive mode: trunk
-branches, branches missing locally, and branches checked out in another worktree are never
-deleted.
 
 ## Troubleshooting
 If you get an error such as:

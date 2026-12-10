@@ -12,14 +12,14 @@ Tidies your work space!
     * Runs 'git gc' to clean up unnecessary files & optimize your local repo
     * Checks your local branches for ones that show as merged to master, and asks for your permission to delete them
     * Checks your local branches for ones that have their corresponding pull requests merged, and asks for your permission to delete them
-    * Safely removes clean worktrees whose HEAD has landed, along with their branches
+    * Offers to remove landed worktrees and their branches. Prompts before discarding changes.
     * Prunes worktrees whose directories are gone, and asks about locked ones that pruning can't reach
 
 Options:
     --rebase-all
 	Rebases all your local branches to the latest master.
     --auto-delete-merged
-	Automatically delete merged branches and landed worktrees without prompting (for non-interactive use, e.g. cron, CI, post-merge hooks).
+	Delete merged branches and landed worktrees without prompting. Back up uncommitted changes first (excluding ignored files).
     --skip-gc
 	Skips the 'git gc' step (which executes by default)
     --skip-prune
@@ -242,12 +242,7 @@ function get_worktree_branches() {
       '
 }
 
-# Every worktree except the main one, as "<path>TAB<branch>TAB<locked>".  A worktree
-# holds its branch hostage - git refuses to delete a checked-out branch - so a
-# worktree whose work has landed keeps a dead branch alive indefinitely.  Locked
-# ones are worse still: a lock (set by an IDE, editor, or backup/sync tool) also
-# excludes them from 'git worktree prune', so they linger even once their directory
-# is gone.  Each entry is only ever removed after proving it clean and landed.
+# List linked worktrees as "<path>TAB<branch>TAB<locked>".
 function get_prunable_worktrees() {
   git worktree list --porcelain 2>/dev/null \
     | awk -v OFS='\t' '
@@ -300,11 +295,12 @@ function head_is_merged() {
 # removal must leave the lock exactly as it found it.
 function remove_worktree() {
     local path="$1" locked="$2"
+    shift 2
     if [[ "$locked" == "1" ]] && ! git worktree unlock "$path"; then
         red "Unable to unlock locked worktree '$path'."
         return 1
     fi
-    if git worktree remove "$path"; then
+    if git worktree remove "$@" "$path"; then
         green "Removed worktree '$path'."
         return 0
     fi
@@ -316,6 +312,52 @@ function remove_worktree() {
     fi
     return 1
 }
+
+# A stash has one tree for tracked files and parents for HEAD, the index, and
+# untracked files. Build it directly so the user's stash stack stays untouched.
+function save_leftovers() (
+    set -o pipefail
+    local path="$1" branch="$2" head="$3" tmp index_file head_tree index_tree work_tree
+    local untracked_tree untracked_commit index_commit saved ref combined_tree
+    cd -- "$path" || return 1
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+
+    index_file=$(git rev-parse --git-path index) || return 1
+    git ls-files --others --exclude-standard -z > "$tmp/paths" || return 1
+    export GIT_INDEX_FILE="$tmp/index"
+    git update-index --add -z --stdin < "$tmp/paths" || return 1
+    untracked_tree=$(git write-tree) || return 1
+    # Git can skip embedded repositories. Check every path before cleanup.
+    git ls-tree -rz --name-only "$untracked_tree" | cmp -s - "$tmp/paths" || return 1
+
+    # Preserve index flags such as skip-worktree while collecting tracked edits.
+    cp -- "$index_file" "$GIT_INDEX_FILE" || return 1
+    index_tree=$(git write-tree) || return 1
+    git add -u || return 1
+    work_tree=$(git write-tree) || return 1
+    head_tree=$(git rev-parse "$head^{tree}") || return 1
+    if [[ ! -s "$tmp/paths" && "$work_tree" == "$index_tree" && "$index_tree" == "$head_tree" ]]; then
+        return 1
+    fi
+    git read-tree --prefix= "$untracked_tree" || return 1
+    git update-index -q --refresh || return 1
+    combined_tree=$(git write-tree) || return 1
+
+    untracked_commit=$(git commit-tree "$untracked_tree" -m "untracked files from $path") || return 1
+    index_commit=$(git commit-tree "$index_tree" -p "$head" -m "index from $path") || return 1
+    saved=$(git commit-tree "$work_tree" -p "$head" -p "$index_commit" -p "$untracked_commit" -m "gh-tidy: leftovers from $path") || return 1
+    ref="refs/gh-tidy/leftovers/$branch/$saved"
+    git update-ref "$ref" "$saved" '' || return 1
+
+    # Reverse only the saved changes. A normal worktree removal checks for new ones.
+    if [[ "$(git rev-parse HEAD)" != "$head" ]] || ! git read-tree --no-recurse-submodules -m -u "$combined_tree" "$head" ||
+        ! GIT_INDEX_FILE="$index_file" git read-tree -i -m "$index_tree" "$head"; then
+        echo "Cleanup failed in '$path'. The recovery snapshot is '$ref'." >&2
+        return 1
+    fi
+    printf '%s\n' "$ref"
+)
 
 # Ask a yes/no question, answering "no" when there's nothing to ask on.  A bare
 # 'read' with no terminal returns non-zero at EOF, which under 'set -e' takes the
@@ -329,6 +371,41 @@ function confirm() {
     read -p $'\e[93m'"${prompt} (y/n) "$'\e[0m' -n 1 -r
     echo
     [[ $REPLY =~ ^[Yy]$ ]]
+}
+
+function remove_landed_worktree() {
+    local path="$1" locked="$2" branch="$3" head="$4" status ref
+    if ! status=$(git -C "$path" status --porcelain --untracked-files=all); then
+        yellow "Keeping worktree '$path' (unable to inspect status)."
+        return 1
+    fi
+    if [[ -z "$status" ]]; then
+        "$AUTO_DELETE_MERGED" || confirm "Remove clean, landed worktree '$path'?" || return 1
+        remove_worktree "$path" "$locked"
+        return
+    fi
+
+    printf '%s\n' "$status"
+    if ! "$AUTO_DELETE_MERGED"; then
+        confirm "Discard the changes above without a backup and remove '$path'?" || return 1
+        remove_worktree "$path" "$locked" --force
+        return
+    fi
+
+    if ! ref=$(save_leftovers "$path" "$branch" "$head"); then
+        red "Unable to save and clean '$path'. Keeping the worktree."
+        return 1
+    fi
+    if remove_worktree "$path" "$locked"; then
+        printf 'Restore changes with: git stash apply --index %q\n' "$ref"
+        return 0
+    fi
+    if git -C "$path" stash apply --index --quiet "$ref"; then
+        git update-ref -d "$ref" || red "Backup retained at '$ref'."
+    else
+        red "Could not restore changes in '$path'. Backup retained at '$ref'."
+    fi
+    return 1
 }
 
 # Removing a worktree leaves its branch behind.  We already proved the branch's
@@ -373,13 +450,6 @@ while IFS=$'\t' read -r -u 3 worktree_path worktree_branch worktree_locked; do
             yellow "Keeping worktree '$worktree_path' (unverifiable HEAD)."
             continue
         fi
-        if ! worktree_status=$(git -C "$worktree_path" status --porcelain --untracked-files=all 2>/dev/null); then
-            yellow "Keeping worktree '$worktree_path' (unable to inspect status)."
-            continue
-        elif [[ -n "$worktree_status" ]]; then
-            yellow "Keeping worktree '$worktree_path' (dirty)."
-            continue
-        fi
         head_is_merged "$worktree_head" && merge_check=0 || merge_check=$?
         if [[ $merge_check -eq 2 ]]; then
             yellow "Keeping worktree '$worktree_path' (GitHub lookup failed; HEAD is unverifiable)."
@@ -388,11 +458,8 @@ while IFS=$'\t' read -r -u 3 worktree_path worktree_branch worktree_locked; do
             yellow "Keeping worktree '$worktree_path' (HEAD is not landed)."
             continue
         fi
-        if "$AUTO_DELETE_MERGED"; then
-            yellow "Auto-removing worktree '$worktree_path' (clean, landed HEAD)"
-            { remove_worktree "$worktree_path" "$worktree_locked" && delete_landed_branch "$worktree_branch"; } || true
-        elif confirm "Worktree ${worktree_path} is clean with a landed HEAD - remove it?"; then
-            { remove_worktree "$worktree_path" "$worktree_locked" && delete_landed_branch "$worktree_branch"; } || true
+        if remove_landed_worktree "$worktree_path" "$worktree_locked" "$worktree_branch" "$worktree_head"; then
+            delete_landed_branch "$worktree_branch" || true
         fi
         continue
     fi

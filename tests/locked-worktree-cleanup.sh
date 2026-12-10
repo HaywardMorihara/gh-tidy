@@ -36,10 +36,41 @@ add_locked_worktree() {
   git -C "$1" worktree lock --reason test "$2"
 }
 
+export GH_TIDY_DEV_MODE=true GH_TIDY_AUTO_DELETE_MERGED=false
+tidy=("$script_dir/gh-tidy" --skip-gc --skip-prune --skip-update-check --trunk main)
+
 run_tidy() {
-  local repo="$1"
-  (cd "$repo" && GH_TIDY_DEV_MODE=true "$script_dir/gh-tidy" \
-    --auto-delete-merged --skip-gc --skip-prune --skip-update-check --trunk main) 2>&1
+  (cd "$1" && "${tidy[@]}" --auto-delete-merged) 2>&1
+}
+
+# Give the single-key confirmation prompts a terminal.
+run_interactive() (
+  cd "$repo"
+  python3 - "$1" "${tidy[@]}" <<'PY'
+import os
+import pty
+import subprocess
+import sys
+
+master, terminal = pty.openpty()
+os.write(master, (sys.argv[1] + "\n").encode())
+subprocess.run(sys.argv[2:], stdin=terminal, stderr=subprocess.STDOUT, check=True, timeout=30)
+PY
+)
+
+# Make the index, working copy, and an untracked file independently verifiable.
+untracked=$'scratch files/line\nbreak'
+make_edits() {
+  echo staged > "$1/README"
+  git -C "$1" add README
+  echo unstaged >> "$1/README"
+  mkdir "$1/scratch files"
+  echo scratch > "$1/$untracked"
+}
+assert_edits() {
+  [[ "$(git -C "$1" show :README)" == staged ]] || fail "wrong staged content in $1"
+  [[ "$(cat "$1/README")" == $'staged\nunstaged' ]] || fail "wrong working copy in $1"
+  [[ "$(cat "$1/$untracked")" == scratch ]] || fail "missing untracked edit in $1"
 }
 
 repo="$tmp/clean"
@@ -61,23 +92,81 @@ assert_exists "$repo"
 assert_no_branch "$repo" topic
 assert_branch "$repo" main
 
+# A failed backup keeps the original edits. A successful one restores all three.
 repo="$tmp/unlocked-dirty"
 worktree="$tmp/unlocked-dirty-worktree"
 make_repo "$repo"
 add_worktree "$repo" "$worktree" topic
+make_edits "$worktree"
+echo ignored >> "$repo/.git/info/exclude"
+touch "$worktree/ignored"
+echo mine >> "$repo/README"
+git -C "$repo" stash push -q -m mine
+# Reject even transient writes to the shared stash while tidy runs.
+cat > "$repo/.git/hooks/reference-transaction" <<'HOOK'
+#!/bin/sh
+[ "$1" != prepared ] || ! grep -Fq " ${REJECT_REF:-refs/stash}"
+HOOK
+chmod +x "$repo/.git/hooks/reference-transaction"
+output=$(REJECT_REF=refs/gh-tidy/leftovers/ run_tidy "$repo")
+assert_contains "$output" "Unable to save"
+assert_branch "$repo" topic
+assert_edits "$worktree"
+
+output=$(run_tidy "$repo")
+assert_missing "$worktree"
+assert_no_branch "$repo" topic
+[[ "$(git -C "$repo" stash list)" == "stash@{0}: On main: mine" ]] || fail "expected the user's stash untouched"
+saved=$(git -C "$repo" for-each-ref --format='%(refname)' refs/gh-tidy/leftovers/topic)
+[[ -n "$saved" ]] || fail "expected the changes saved under refs/gh-tidy/leftovers/topic"
+assert_contains "$output" "git stash apply --index $saved"
+# Recover the original index, working copy, and untracked files.
+git -C "$repo" worktree add -q --detach "$tmp/restored" "$saved^1"
+git -C "$tmp/restored" stash apply --index -q "$saved"
+assert_edits "$tmp/restored"
+[[ ! -e "$tmp/restored/ignored" ]] || fail "expected ignored files to be excluded"
+
+# A locked worktree with only untracked files and an empty HEAD tree.
+repo="$tmp/dirty"
+worktree="$tmp/dirty landed"
+make_repo "$repo"
+git -C "$repo" rm -q README
+git -C "$repo" commit -qm "empty tree"
+add_locked_worktree "$repo" "$worktree" feat/dirty
 touch "$worktree/dirty"
 output=$(run_tidy "$repo")
-assert_exists "$worktree"
-assert_branch "$repo" topic
+assert_missing "$worktree"
+assert_no_branch "$repo" feat/dirty
+assert_contains "$output" "?? dirty"
+[[ -n "$(git -C "$repo" for-each-ref refs/gh-tidy/leftovers/feat/dirty)" ]] || fail "expected the changes saved"
 
-repo="$tmp/dirty"
-worktree="$tmp/dirty-landed"
+repo="$tmp/interactive"
+worktree="$tmp/interactive-worktree"
 make_repo "$repo"
 add_locked_worktree "$repo" "$worktree" topic
-touch "$worktree/dirty"
-output=$(run_tidy "$repo")
-assert_exists "$worktree"
-assert_contains "$output" "dirty"
+make_edits "$worktree"
+
+# Neither a missing terminal nor a declined prompt authorizes removal.
+output=$(cd "$repo" && "${tidy[@]}" </dev/null 2>&1)
+assert_contains "$output" "Not interactive, skipping"
+assert_edits "$worktree"
+assert_branch "$repo" topic
+[[ -z "$(git -C "$repo" for-each-ref refs/gh-tidy)" ]] || fail "unexpected unattended backup"
+
+output=$(run_interactive n)
+assert_contains "$output" "MM README"
+assert_contains "$output" "scratch files"
+assert_contains "$output" "without a backup"
+assert_branch "$repo" topic
+assert_contains "$(git -C "$repo" worktree list --porcelain)" "locked test"
+assert_edits "$worktree"
+[[ -z "$(git -C "$repo" for-each-ref refs/gh-tidy/leftovers)" ]] || fail "unexpected backup after declining"
+
+# Confirm both worktree removal and the subsequent branch deletion.
+output=$(run_interactive yy)
+assert_missing "$worktree"
+assert_no_branch "$repo" topic
+[[ -z "$(git -C "$repo" for-each-ref refs/gh-tidy/leftovers refs/stash)" ]] || fail "unexpected interactive backup"
 
 repo="$tmp/unlanded"
 worktree="$tmp/unlanded-worktree"
@@ -86,13 +175,15 @@ add_locked_worktree "$repo" "$worktree" topic
 touch "$worktree/unlanded"
 git -C "$worktree" add unlanded
 git -C "$worktree" commit -qm unlanded
+touch "$worktree/scratch"
 gh() { return 0; }
 export -f gh
 output=$(run_tidy "$repo")
 unset -f gh
 assert_exists "$worktree"
 assert_contains "$output" "not landed"
-# Clean but unlanded: neither the worktree nor its branch may be touched.
+# Unlanded: neither the worktree, its uncommitted changes, nor its branch may be touched.
+[[ -e "$worktree/scratch" ]] || fail "expected the unlanded worktree's untracked file to survive"
 assert_branch "$repo" topic
 
 repo="$tmp/lookup-failure"
@@ -188,19 +279,26 @@ output=$(run_tidy "$repo")
 repo="$tmp/remove-failure"
 worktree="$tmp/remove-failure-worktree"
 submodule="$tmp/submodule"
-git init -q -b main "$submodule"
-git -C "$submodule" config user.name test
-git -C "$submodule" config user.email test@example.com
-touch "$submodule/README"
-git -C "$submodule" add README
-git -C "$submodule" commit -qm initial
+make_repo "$submodule"
 make_repo "$repo"
 git -C "$repo" -c protocol.file.allow=always submodule add -q "$submodule" vendor/submodule
 git -C "$repo" commit -qm 'add submodule'
 add_locked_worktree "$repo" "$worktree" topic
 git -C "$worktree" -c protocol.file.allow=always submodule update --init -q
-output=$(run_tidy "$repo" || true)
-assert_contains "$(git -C "$repo" worktree list --porcelain)" "locked"
+# The superproject cannot save edits inside a submodule.
+echo dirty >> "$worktree/vendor/submodule/README"
+output=$(run_tidy "$repo")
+assert_contains "$output" "Unable to save"
+assert_contains "$(cat "$worktree/vendor/submodule/README")" dirty
+[[ -z "$(git -C "$repo" for-each-ref refs/gh-tidy refs/stash)" ]] || fail "unexpected submodule backup"
+
+# Even a clean initialized submodule blocks ordinary worktree removal.
+git -C "$worktree/vendor/submodule" restore README
+make_edits "$worktree"
+output=$(run_tidy "$repo")
 assert_contains "$output" "Unable to remove worktree"
+assert_contains "$(git -C "$repo" worktree list --porcelain)" "locked"
+assert_edits "$worktree"
+[[ -z "$(git -C "$repo" for-each-ref refs/gh-tidy)" ]] || fail "expected no leftovers ref after restoring"
 
 echo "PASS: locked worktree cleanup"
